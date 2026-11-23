@@ -104,4 +104,16 @@ if(BUILD_TESTING)
             releases_same_batch_flush_failure releases_same_batch_write_failure async_logger_backpressure
             PROPERTIES TIMEOUT 10
     )
+
+    add_executable(spsc_ring_buffer_test
+            tests/spsc_ring_buffer_test.cpp
+    )
+
+    target_include_directories(spsc_ring_buffer_test PRIVATE include)
+    target_link_libraries(spsc_ring_buffer_test PRIVATE
+            Threads::Threads
+    )
+
+    add_test(NAME spsc_ring_buffer COMMAND spsc_ring_buffer_test)
+    set_tests_properties(spsc_ring_buffer PROPERTIES TIMEOUT 10)
 endif()
