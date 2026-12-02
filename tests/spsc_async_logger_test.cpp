@@ -5,6 +5,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -340,11 +342,87 @@ bool test_flush_failure_and_race() {
     return true;
 }
 
+bool test_message_size_boundaries() {
+    const std::filesystem::path path = "spsc_async_boundaries_test.log";
+    std::filesystem::remove(path);
+
+    const std::vector<std::string> payloads = {
+        "",
+        "a",
+        std::string(127, 'b'),
+        std::string(128, 'c'),       // exact kInlineCapacity
+        std::string(129, 'd'),       // first overflow size
+        std::string(4096, 'e'),      // multi-KB overflow
+        std::string(70 * 1024, 'f'), // exceeds 64 KB write buffer threshold
+    };
+
+    bool ok = true;
+    {
+        tinylog::SpscAsyncLogger logger(path);
+        // Exercise default-constructed string_view (nullptr, 0) explicitly.
+        logger.log(tinylog::Level::Info, std::string_view{});
+        for (const auto& payload : payloads) {
+            logger.log(tinylog::Level::Info, payload);
+        }
+
+        // Exercise backpressure retry path with alternating inline (128B) and overflow (200B).
+        const std::string inline_msg(128, 'i');
+        const std::string overflow_msg(200, 'o');
+        for (int i = 0; i < 1500; ++i) {
+            logger.log(tinylog::Level::Debug, (i % 2 == 0) ? inline_msg : overflow_msg);
+        }
+
+        logger.shutdown();
+    }
+
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "Failed to open boundary test log file\n";
+        std::filesystem::remove(path);
+        return false;
+    }
+
+    auto expect_line = [&](const std::string& expected, const char* label) -> bool {
+        std::string line;
+        if (!std::getline(in, line) || line != expected) {
+            std::cerr << "Boundary mismatch (" << label << "): expected len=" << expected.size()
+                      << ", got len=" << line.size() << '\n';
+            return false;
+        }
+        return true;
+    };
+
+    ok = ok && expect_line("[INFO] ", "default string_view");
+    for (std::size_t i = 0; i < payloads.size(); ++i) {
+        ok = ok && expect_line("[INFO] " + payloads[i], "boundary payload");
+    }
+
+    const std::string expected_inline = "[DEBUG] " + std::string(128, 'i');
+    const std::string expected_overflow = "[DEBUG] " + std::string(200, 'o');
+    for (int i = 0; i < 1500; ++i) {
+        ok = ok && expect_line((i % 2 == 0) ? expected_inline : expected_overflow,
+                               "backpressure mixed");
+    }
+
+    std::string extra;
+    if (std::getline(in, extra)) {
+        std::cerr << "Unexpected extra line in boundary test\n";
+        ok = false;
+    }
+
+    std::filesystem::remove(path);
+    return ok;
+}
+
 } // namespace
 
 int main() {
     if (!test_basic_and_destructor_drain()) {
         std::cerr << "test_basic_and_destructor_drain failed\n";
+        return 1;
+    }
+    if (!test_message_size_boundaries()) {
+        std::cerr << "test_message_size_boundaries failed\n";
         return 1;
     }
     if (!test_backpressure_over_capacity()) {

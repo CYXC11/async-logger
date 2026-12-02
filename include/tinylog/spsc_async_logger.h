@@ -4,9 +4,12 @@
 #include "tinylog/spsc_ring_buffer.h"
 
 #include <atomic>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -20,7 +23,7 @@ namespace tinylog {
 /**
  * @brief Single-producer, single-consumer asynchronous logger.
  *
- * Thread-safety contract (V2.0-03):
+ * Thread-safety contract (V2.0-04):
  * - log() and flush() must be called by only one producer thread at a time.
  * - shutdown() must not be called concurrently with log(), flush(), or another shutdown().
  * - Callers must stop and synchronize producer activity before calling shutdown().
@@ -39,8 +42,42 @@ public:
 
 private:
     struct LogEntry {
+        static constexpr std::size_t kInlineCapacity = 128;
+
         Level level;
-        std::string message;
+        std::size_t inline_size{0};
+        std::array<char, kInlineCapacity> inline_buf;
+        std::string overflow;
+
+        LogEntry(Level lvl, std::string_view msg) : level(lvl) {
+            if (msg.size() <= kInlineCapacity) {
+                inline_size = msg.size();
+                if (inline_size > 0) {
+                    std::memcpy(inline_buf.data(), msg.data(), inline_size);
+                }
+            } else {
+                overflow.assign(msg.data(), msg.size());
+            }
+        }
+
+
+        LogEntry(LogEntry&& other) noexcept : level(other.level),
+                                              inline_size(other.inline_size),
+                                              overflow(std::move(other.overflow)) {
+            if (inline_size > 0) {
+                std::memcpy(inline_buf.data(), other.inline_buf.data(), inline_size);
+                other.inline_size = 0;
+            }
+        }
+        LogEntry(const LogEntry&) = delete;
+        LogEntry& operator=(const LogEntry&) = delete;
+        LogEntry& operator=(LogEntry&&) = delete;
+
+        std::string_view view() const noexcept {
+            return overflow.empty()
+                       ? std::string_view(inline_buf.data(), inline_size)
+                       : std::string_view(overflow);
+        }
     };
 
     struct FlushState {
@@ -72,7 +109,13 @@ private:
     void worker_loop();
 
     SpscRingBuffer<Task, kCapacity> queue_;
-    Logger sink_;
+    std::ofstream file_;
+    std::string write_buffer_;
+
+    static constexpr std::size_t kWriteBufferThreshold = 64 * 1024; // 64 KB
+
+    void append_log(Level level, std::string_view message);
+    void flush_write_buffer();
 
     WakeChannel wake_;
     SpaceChannel space_;

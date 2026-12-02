@@ -10,9 +10,30 @@
 
 namespace tinylog {
 
+namespace {
+std::string_view level_prefix(Level level) noexcept {
+    switch (level) {
+    case Level::Debug:
+        return "[DEBUG] ";
+    case Level::Info:
+        return "[INFO] ";
+    case Level::Warn:
+        return "[WARN] ";
+    case Level::Error:
+        return "[ERROR] ";
+    }
+    return "[UNKNOWN] ";
+}
+}
+
 SpscAsyncLogger::SpscAsyncLogger(const std::filesystem::path& path)
-    : sink_(path) {
+    : file_(path, std::ios::app | std::ios::binary) {
     // 启动后台 worker 线程
+    if (!file_) {
+        throw std::runtime_error("Failed to open log file: " + path.string());
+    }
+    write_buffer_.reserve(kWriteBufferThreshold + 4096); // 预留额外空间，避免频繁分配
+
     worker_ = std::thread(&SpscAsyncLogger::worker_loop, this);
 }
 
@@ -26,7 +47,7 @@ SpscAsyncLogger::~SpscAsyncLogger() {
 }
 
 void SpscAsyncLogger::log(Level level, std::string_view message) {
-    Task task = LogEntry{.level = level, .message = std::string(message)};
+    Task task(std::in_place_type<LogEntry>, level, message);
 
     if (worker_failed_.load(std::memory_order::acquire)) {
         throw std::runtime_error("SpscAsyncLogger worker failed");
@@ -108,7 +129,7 @@ void SpscAsyncLogger::flush() {
             }
             space_.waiting.store(false, std::memory_order_release);
 
-                throw std::runtime_error("SpscAsyncLogger worker failed");
+            throw std::runtime_error("SpscAsyncLogger worker failed");
         }
         if (stopping_.load(std::memory_order_acquire)) {
             {
@@ -176,9 +197,14 @@ void SpscAsyncLogger::process_task(Task& task) {
 #ifdef TINYLOG_SPSC_TEST_HOOKS
         spsc_test::before_sink_log();
 #endif
-        sink_.log(entry->level, entry->message);
+        append_log(entry->level, entry->view());
     } else if (auto* request = std::get_if<FlushRequest>(&task)) {
-        sink_.flush();
+        flush_write_buffer();
+        file_.flush();
+        if (!file_) {
+            throw std::runtime_error("Failed to flush log file");
+        }
+
         {
             std::lock_guard<std::mutex> lock(flush_mutex_);
             if (!request->state->completed) {
@@ -219,6 +245,8 @@ void SpscAsyncLogger::worker_loop() {
                 break;
             }
 
+            flush_write_buffer();
+
             // 6. 阻塞等待新任务或停止信号
             auto old = wake_.epoch.load(std::memory_order_acquire);
             wake_.sleeping.store(true, std::memory_order_release);
@@ -239,7 +267,11 @@ void SpscAsyncLogger::worker_loop() {
             wake_.sleeping.store(false, std::memory_order_release);
         }
 
-        sink_.flush();
+        flush_write_buffer();
+        file_.flush();
+        if (!file_) {
+            throw std::runtime_error("Failed to flush log file during shutdown");
+        }
     } catch (...) {
         worker_failed_.store(true, std::memory_order_release);
         {
@@ -257,6 +289,26 @@ void SpscAsyncLogger::worker_loop() {
 
         space_.epoch.fetch_add(1, std::memory_order_release);
         space_.epoch.notify_all();
+    }
+}
+
+void SpscAsyncLogger::append_log(Level level, std::string_view message) {
+    write_buffer_.append(level_prefix(level));
+    write_buffer_.append(message);
+    write_buffer_.push_back('\n');
+
+    if (write_buffer_.size() >= kWriteBufferThreshold) {
+        flush_write_buffer();
+    }
+}
+
+void SpscAsyncLogger::flush_write_buffer() {
+    if (!write_buffer_.empty()) {
+        file_.write(write_buffer_.data(), static_cast<std::streamsize>(write_buffer_.size()));
+        write_buffer_.clear();
+        if (!file_) {
+            throw std::runtime_error("Cannot write log message");
+        }
     }
 }
 
