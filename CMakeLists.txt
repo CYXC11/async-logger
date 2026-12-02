@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(async_logger STATIC
         src/logger.cpp
         src/async_logger.cpp
+        src/spsc_async_logger.cpp
 )
 
 target_include_directories(async_logger PUBLIC
@@ -58,6 +59,15 @@ add_executable(tinylog_backpressure_bench
 )
 
 target_link_libraries(tinylog_backpressure_bench PRIVATE
+        async_logger
+        Threads::Threads
+)
+
+add_executable(tinylog_spsc_bench
+        benchmarks/spsc_comparison.cpp
+)
+
+target_link_libraries(tinylog_spsc_bench PRIVATE
         async_logger
         Threads::Threads
 )
@@ -116,4 +126,42 @@ if(BUILD_TESTING)
 
     add_test(NAME spsc_ring_buffer COMMAND spsc_ring_buffer_test)
     set_tests_properties(spsc_ring_buffer PROPERTIES TIMEOUT 10)
+
+    add_executable(spsc_async_logger_test
+            tests/spsc_async_logger_test.cpp
+    )
+
+    target_link_libraries(spsc_async_logger_test PRIVATE
+            async_logger
+            Threads::Threads
+    )
+
+    add_test(NAME spsc_async_logger COMMAND spsc_async_logger_test)
+    set_tests_properties(spsc_async_logger PROPERTIES TIMEOUT 10)
+
+    add_executable(spsc_interleaving_test
+            tests/spsc_interleaving_test.cpp
+            src/spsc_async_logger.cpp
+            src/logger.cpp
+    )
+
+    target_include_directories(spsc_interleaving_test PRIVATE include tests)
+    target_compile_definitions(spsc_interleaving_test PRIVATE TINYLOG_SPSC_TEST_HOOKS)
+    target_link_libraries(spsc_interleaving_test PRIVATE Threads::Threads)
+
+    add_test(NAME spsc_rejects_log_after_flush_failure
+            COMMAND spsc_interleaving_test rejects_log_after_flush_failure)
+    add_test(NAME spsc_flush_push_after_worker_failed
+            COMMAND spsc_interleaving_test flush_push_after_worker_failed)
+    add_test(NAME spsc_shutdown_drains_after_empty_pop
+            COMMAND spsc_interleaving_test shutdown_drains_after_empty_pop)
+    add_test(NAME spsc_backpressure_unblocked_by_worker_failure
+            COMMAND spsc_interleaving_test backpressure_unblocked_by_worker_failure)
+    set_tests_properties(
+            spsc_rejects_log_after_flush_failure
+            spsc_flush_push_after_worker_failed
+            spsc_shutdown_drains_after_empty_pop
+            spsc_backpressure_unblocked_by_worker_failure
+            PROPERTIES TIMEOUT 10
+    )
 endif()
