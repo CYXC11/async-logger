@@ -6,6 +6,7 @@
 
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace tinylog {
 
@@ -27,20 +28,38 @@ SpscAsyncLogger::~SpscAsyncLogger() {
 void SpscAsyncLogger::log(Level level, std::string_view message) {
     Task task = LogEntry{.level = level, .message = std::string(message)};
 
+    if (worker_failed_.load(std::memory_order::acquire)) {
+        throw std::runtime_error("SpscAsyncLogger worker failed");
+    }
+    if (stopping_.load(std::memory_order::acquire)) {
+        throw std::runtime_error("SpscAsyncLogger is stopping, cannot log new messages.");
+    }
+
+    if (queue_.try_push(std::move(task))) {
+        // 成功入队，唤醒后台线程
+        notify_worker_if_sleeping();
+        return;
+    }
+
     while (true) {
         // 存快照值，用于等待队列有空间或 worker 线程唤醒
-        auto old = space_epoch_.load(std::memory_order_acquire);
+        auto old = space_.epoch.load(std::memory_order_acquire);
+        space_.waiting.store(true, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
         if (worker_failed_.load(std::memory_order::acquire)) {
+            space_.waiting.store(false, std::memory_order_release);
             throw std::runtime_error("SpscAsyncLogger worker failed");
         }
         if (stopping_.load(std::memory_order::acquire)) {
+            space_.waiting.store(false, std::memory_order_release);
             throw std::runtime_error("SpscAsyncLogger is stopping, cannot log new messages.");
         }
 
         if (queue_.try_push(std::move(task))) {
             // 成功入队，唤醒后台线程
-            wake_epoch_.fetch_add(1, std::memory_order_release);
-            wake_epoch_.notify_one();
+            space_.waiting.store(false, std::memory_order_release);
+            notify_worker_if_sleeping();
             return;
         }
 
@@ -48,7 +67,8 @@ void SpscAsyncLogger::log(Level level, std::string_view message) {
 #ifdef TINYLOG_SPSC_TEST_HOOKS
         spsc_test::before_log_space_wait();
 #endif
-        space_epoch_.wait(old, std::memory_order_acquire);
+        space_.epoch.wait(old, std::memory_order_acquire);
+        space_.waiting.store(false, std::memory_order_release);
     }
 }
 
@@ -75,7 +95,10 @@ void SpscAsyncLogger::flush() {
 
     while (true) {
         // 存快照值，用于等待队列有空间或 worker 线程唤醒
-        auto old = space_epoch_.load(std::memory_order_acquire);
+        auto old = space_.epoch.load(std::memory_order_acquire);
+        space_.waiting.store(true, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
         if (worker_failed_.load(std::memory_order::acquire)) {
             {
                 std::lock_guard<std::mutex> lock(flush_mutex_);
@@ -83,8 +106,9 @@ void SpscAsyncLogger::flush() {
                     pending_flush_.reset();
                 }
             }
+            space_.waiting.store(false, std::memory_order_release);
 
-            throw std::runtime_error("SpscAsyncLogger worker failed");
+                throw std::runtime_error("SpscAsyncLogger worker failed");
         }
         if (stopping_.load(std::memory_order_acquire)) {
             {
@@ -93,7 +117,7 @@ void SpscAsyncLogger::flush() {
                     pending_flush_.reset();
                 }
             }
-
+            space_.waiting.store(false, std::memory_order_release);
             throw std::runtime_error("cannot flush while stopping.");
         }
 
@@ -102,13 +126,12 @@ void SpscAsyncLogger::flush() {
 #endif
         if (queue_.try_push(std::move(task))) {
             // 成功入队，唤醒后台线程
-            wake_epoch_.fetch_add(1, std::memory_order_release);
-            wake_epoch_.notify_one();
+            space_.waiting.store(false, std::memory_order_release);
+            notify_worker_if_sleeping();
             break;
         }
 
-        // 如果队列满了，等待空位或故障唤醒后再重试
-        space_epoch_.wait(old, std::memory_order_acquire);
+        space_.epoch.wait(old, std::memory_order_acquire);
     }
 
     // 等待刷新完成
@@ -117,8 +140,8 @@ void SpscAsyncLogger::flush() {
 
 void SpscAsyncLogger::shutdown() {
     stopping_.store(true, std::memory_order_release);
-    wake_epoch_.fetch_add(1, std::memory_order_release);
-    wake_epoch_.notify_one();
+    wake_.epoch.fetch_add(1, std::memory_order_release);
+    wake_.epoch.notify_one();
 #ifdef TINYLOG_SPSC_TEST_HOOKS
     spsc_test::after_shutdown_stopping_set();
 #endif
@@ -131,54 +154,22 @@ void SpscAsyncLogger::shutdown() {
     }
 }
 
-void SpscAsyncLogger::worker_loop() {
-    try {
-        while (true) {
-            // 1. 等待唤醒信号
-            auto old = wake_epoch_.load(std::memory_order_acquire);
-
-            // 2. 处理队列中的日志条目
-            while (auto task_opt = queue_.try_pop()) {
-                // 3. 通知生产者有空间
-                space_epoch_.fetch_add(1, std::memory_order_release);
-                space_epoch_.notify_one();
-                process_task(*task_opt);
-            }
-
-            // 4. 检查是否需要停止
-#ifdef TINYLOG_SPSC_TEST_HOOKS
-            spsc_test::after_empty_pop_before_stopping();
-#endif
-            if (stopping_.load(std::memory_order_acquire)) {
-                // 5. 排空队列
-                while (auto task_opt = queue_.try_pop()) {
-                    process_task(*task_opt);
-                }
-                break;
-            }
-            wake_epoch_.wait(old, std::memory_order_acquire);
-        }
-
-        sink_.flush();
-    } catch (...) {
-        worker_failed_.store(true, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lock(flush_mutex_);
-            flush_worker_failed_ = true;
-            if (pending_flush_ && !pending_flush_->completed) {
-                pending_flush_->completion.set_exception(std::current_exception());
-                pending_flush_->completed = true;
-                pending_flush_.reset();
-            }
-        }
-#ifdef TINYLOG_SPSC_TEST_HOOKS
-        spsc_test::after_flush_exception_delivered();
-#endif
-
-        space_epoch_.fetch_add(1, std::memory_order_release);
-        space_epoch_.notify_all();
+void SpscAsyncLogger::notify_worker_if_sleeping() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (wake_.sleeping.load(std::memory_order_relaxed)) {
+        wake_.epoch.fetch_add(1, std::memory_order_release);
+        wake_.epoch.notify_one();
     }
 }
+
+void SpscAsyncLogger::notify_producer_if_waiting() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (space_.waiting.load(std::memory_order_relaxed)) {
+        space_.epoch.fetch_add(1, std::memory_order_release);
+        space_.epoch.notify_one();
+    }
+}
+
 
 void SpscAsyncLogger::process_task(Task& task) {
     if (auto* entry = std::get_if<LogEntry>(&task)) {
@@ -200,4 +191,73 @@ void SpscAsyncLogger::process_task(Task& task) {
         }
     }
 }
+
+void SpscAsyncLogger::worker_loop() {
+    try {
+        std::vector<Task> batch;
+        batch.reserve(kCapacity);
+        while (true) {
+            // 2. 处理队列中的日志条目
+            while (queue_.try_pop_batch(batch, kCapacity) > 0) {
+                // 槽位已在 try_pop_batch 里一次性归还，先按需唤醒生产者，再做 I/O
+                notify_producer_if_waiting();
+                for (auto& task : batch) {
+                    process_task(task);
+                }
+                batch.clear(); // 清元素但保留 capacity，不重新分配内存
+            }
+
+            // 4. 检查是否需要停止
+#ifdef TINYLOG_SPSC_TEST_HOOKS
+            spsc_test::after_empty_pop_before_stopping();
+#endif
+            if (stopping_.load(std::memory_order_acquire)) {
+                // 5. 排空队列
+                while (auto task_opt = queue_.try_pop()) {
+                    process_task(*task_opt);
+                }
+                break;
+            }
+
+            // 6. 阻塞等待新任务或停止信号
+            auto old = wake_.epoch.load(std::memory_order_acquire);
+            wake_.sleeping.store(true, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (auto task_opt = queue_.try_pop()) {
+                wake_.sleeping.store(false, std::memory_order_release);
+                notify_producer_if_waiting();
+                process_task(*task_opt);
+                continue;
+            }
+
+            if (stopping_.load(std::memory_order_acquire)) {
+                wake_.sleeping.store(false, std::memory_order_release);
+                continue;
+            }
+
+            wake_.epoch.wait(old, std::memory_order_acquire);
+            wake_.sleeping.store(false, std::memory_order_release);
+        }
+
+        sink_.flush();
+    } catch (...) {
+        worker_failed_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(flush_mutex_);
+            flush_worker_failed_ = true;
+            if (pending_flush_ && !pending_flush_->completed) {
+                pending_flush_->completion.set_exception(std::current_exception());
+                pending_flush_->completed = true;
+                pending_flush_.reset();
+            }
+        }
+#ifdef TINYLOG_SPSC_TEST_HOOKS
+        spsc_test::after_flush_exception_delivered();
+#endif
+
+        space_.epoch.fetch_add(1, std::memory_order_release);
+        space_.epoch.notify_all();
+    }
+}
+
 } // namespace tinylog

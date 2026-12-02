@@ -20,7 +20,7 @@ namespace tinylog {
 /**
  * @brief Single-producer, single-consumer asynchronous logger.
  *
- * Thread-safety contract (V2.0-02C):
+ * Thread-safety contract (V2.0-03):
  * - log() and flush() must be called by only one producer thread at a time.
  * - shutdown() must not be called concurrently with log(), flush(), or another shutdown().
  * - Callers must stop and synchronize producer activity before calling shutdown().
@@ -54,18 +54,30 @@ private:
 
     using Task = std::variant<LogEntry, FlushRequest>;
 
+    struct alignas(64) WakeChannel {
+        std::atomic<std::uint32_t> epoch{0};
+        std::atomic<bool> sleeping{false};
+    };
+
+    struct alignas(64) SpaceChannel {
+        std::atomic<std::uint32_t> epoch{0};
+        std::atomic<bool> waiting{false};
+    };
+
     static constexpr std::size_t kCapacity = 1024;
 
+    void notify_worker_if_sleeping();
+    void notify_producer_if_waiting();
     void process_task(Task& task);
     void worker_loop();
 
     SpscRingBuffer<Task, kCapacity> queue_;
     Logger sink_;
 
-    std::atomic<std::uint64_t> wake_epoch_{0};
-    std::atomic<std::uint64_t> space_epoch_{0};
+    WakeChannel wake_;
+    SpaceChannel space_;
 
-    std::atomic<bool> stopping_{false};
+    alignas(64) std::atomic<bool> stopping_{false};
     std::atomic<bool> worker_failed_{false};
 
     std::mutex flush_mutex_;

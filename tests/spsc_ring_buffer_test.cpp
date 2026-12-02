@@ -5,6 +5,7 @@
 #include <iostream>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -186,6 +187,123 @@ bool test_lifetime() {
     return true;
 }
 
+bool test_pop_batch_single_threaded() {
+    constexpr std::size_t capacity = 8;
+    tinylog::SpscRingBuffer<MoveConstructOnly, capacity> buffer;
+    std::vector<MoveConstructOnly> out;
+
+    if (buffer.try_pop_batch(out, 4) != 0 || !out.empty()) {
+        std::cerr << "try_pop_batch should return 0 on an empty queue\n";
+        return false;
+    }
+
+    // Advance indices past a wrap boundary, then batch-pop across the wrap.
+    int next_push = 0;
+    int next_expected = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (!buffer.try_push(MoveConstructOnly{next_push++})) {
+            return false;
+        }
+    }
+
+    if (buffer.try_pop_batch(out, 0) != 0 || !out.empty()) {
+        std::cerr << "try_pop_batch(out, 0) should return 0\n";
+        return false;
+    }
+
+    if (buffer.try_pop_batch(out, 4) != 4 || out.size() != 4) {
+        std::cerr << "try_pop_batch should respect max_count=4\n";
+        return false;
+    }
+    for (const auto& item : out) {
+        if (item.value != next_expected++) {
+            std::cerr << "Batch FIFO mismatch before wrap\n";
+            return false;
+        }
+    }
+    out.clear();
+
+    // Fill 6 more so entries span across index 8 -> 0..3.
+    for (int i = 0; i < 6; ++i) {
+        if (!buffer.try_push(MoveConstructOnly{next_push++})) {
+            return false;
+        }
+    }
+
+    if (buffer.try_pop_batch(out, capacity) != capacity || out.size() != capacity) {
+        std::cerr << "try_pop_batch across wrap should drain full capacity\n";
+        return false;
+    }
+    for (const auto& item : out) {
+        if (item.value != next_expected++) {
+            std::cerr << "Batch FIFO mismatch across wrap\n";
+            return false;
+        }
+    }
+
+    if (buffer.try_pop()) {
+        std::cerr << "Queue should be empty after draining full batch\n";
+        return false;
+    }
+    return true;
+}
+
+template <std::size_t Capacity>
+bool test_concurrent_batch() {
+    constexpr int total = 100'000;
+    tinylog::SpscRingBuffer<int, Capacity> buffer;
+    std::atomic<bool> producer_done{false};
+    int consumed = 0;
+    bool fifo_ok = true;
+
+    std::thread producer([&] {
+        for (int value = 0; value < total; ++value) {
+            while (!buffer.try_push(int{value})) {
+                std::this_thread::yield();
+            }
+        }
+        producer_done.store(true, std::memory_order_release);
+    });
+
+    std::thread consumer([&] {
+        std::vector<int> batch;
+        batch.reserve(Capacity);
+        while (consumed < total) {
+            std::size_t popped = buffer.try_pop_batch(batch, Capacity);
+            if (popped == 0) {
+                if (!producer_done.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                popped = buffer.try_pop_batch(batch, Capacity);
+                if (popped == 0) {
+                    break;
+                }
+            }
+
+            for (int value : batch) {
+                if (fifo_ok && value != consumed) {
+                    std::cerr << "Concurrent batch FIFO (capacity " << Capacity << "): expected "
+                              << consumed << ", got " << value << '\n';
+                    fifo_ok = false;
+                }
+                ++consumed;
+            }
+            batch.clear();
+        }
+    });
+
+    producer.join();
+    consumer.join();
+
+    if (consumed != total || buffer.try_pop()) {
+        std::cerr << "Concurrent batch drain mismatch (capacity " << Capacity << "): consumed "
+                  << consumed << " of " << total << '\n';
+        return false;
+    }
+    return fifo_ok;
+}
+
 } // namespace
 
 int main() {
@@ -194,6 +312,10 @@ int main() {
         return 1;
     }
     if (!test_concurrent<2>() || !test_concurrent<8>() || !test_lifetime()) {
+        return 1;
+    }
+    if (!test_pop_batch_single_threaded() || !test_concurrent_batch<4>() ||
+        !test_concurrent_batch<64>()) {
         return 1;
     }
 
