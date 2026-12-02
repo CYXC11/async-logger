@@ -72,6 +72,15 @@ target_link_libraries(tinylog_spsc_bench PRIVATE
         Threads::Threads
 )
 
+add_executable(tinylog_latency_bench
+        benchmarks/latency_benchmark.cpp
+)
+
+target_link_libraries(tinylog_latency_bench PRIVATE
+        async_logger
+        Threads::Threads
+)
+
 # 4. 配置测试
 include(CTest)
 
